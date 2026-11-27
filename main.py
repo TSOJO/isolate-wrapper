@@ -89,6 +89,22 @@ class IsolateSandbox:
         )
         logging.info('Cleaned up box %d.', self.box_id)
 
+    def _write_box_files(self, files: Optional[Dict[str, str]]) -> None:
+        """Writes `{filename: content}` files into the box so the program can open() them."""
+        if not files:
+            return
+        for name, content in files.items():
+            with open(os.path.join(self.box_path, name), 'w', encoding='utf-8') as f:
+                f.write(content)
+
+    def _remove_box_files(self, names) -> None:
+        """Removes the named files from the box, ignoring any that are absent."""
+        for name in names:
+            try:
+                os.remove(os.path.join(self.box_path, name))
+            except FileNotFoundError:
+                pass
+
     def judge(
         self,
         source_code: SourceCode,
@@ -176,7 +192,8 @@ class IsolateSandbox:
         time_limit: int,
         memory_limit: int,
         file_in: Optional[str] = None,
-        file_out: Optional[str] = None
+        file_out: Optional[str] = None,
+        extra_files: Optional[List[Dict[str, str]]] = None
     ) -> Generator[Tuple[str, Result], None, None]:
         """Gets the outputs of a code given inputs.
 
@@ -187,15 +204,23 @@ class IsolateSandbox:
             memory_limit (int): The memory limit.
             file_in (Optional[str]): The file to write the input to.
             file_out (Optional[str]): The file to read the output from.
+            extra_files (Optional[List[Dict[str, str]]]): Per-input `{filename: content}` files to
+                place in the box so the program can open() them. Its length must match `inputs`.
 
         Yields:
             Generator[Tuple[str, Result], None, None]: A Generator of tuples of the output and the Result. The Verdict AC means code ran successfully without errors.
         """
         logging.info('Generating outputs...')
-        
+
+        prev_file_names = set()
         try:
-            for input in inputs:
-                output, error, metadata, return_code = self.run_code(source_code, input, time_limit, memory_limit, file_in=file_in, file_out=file_out)
+            for index, input in enumerate(inputs):
+                # Remove files left over from the previous testcase that this one doesn't define,
+                # so an override from an earlier testcase can't leak into a later one.
+                this_files = extra_files[index] if extra_files else None
+                self._remove_box_files(prev_file_names - set(this_files or {}))
+                prev_file_names = set(this_files or {})
+                output, error, metadata, return_code = self.run_code(source_code, input, time_limit, memory_limit, file_in=file_in, file_out=file_out, extra_files=this_files)
                 message = ''
                 if return_code == COMPILATION_ERROR_RETURN_CODE:
                     verdict = Verdict.CE
@@ -224,7 +249,8 @@ class IsolateSandbox:
         time_limit: int,
         memory_limit: int,
         file_in: Optional[str] = None,
-        file_out: Optional[str] = None
+        file_out: Optional[str] = None,
+        extra_files: Optional[Dict[str, str]] = None
     ) -> Tuple[str, str, Dict[str, str], int]:
         """Runs the code and return the output, error, metadata, and return code.
 
@@ -246,7 +272,11 @@ class IsolateSandbox:
         if compile_message:
             logging.info('Compilation failed.')
             return ('', compile_message, {}, COMPILATION_ERROR_RETURN_CODE)
-        
+
+        # Teacher-provided files the program may open(). Written after the code so a stray file
+        # can't clobber it, and written every run since the box persists between testcases.
+        self._write_box_files(extra_files)
+
         if file_in is not None:
             with open(os.path.join(self.box_path, file_in), 'w', encoding='utf-8') as f:
                 f.write(input)
